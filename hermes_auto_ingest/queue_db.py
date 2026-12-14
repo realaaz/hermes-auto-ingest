@@ -207,6 +207,12 @@ class QueueDB:
             "SELECT COUNT(*) FROM doc_facts WHERE doc_hash=?", (doc_hash,)).fetchone()
         return int(row[0]) if row else 0
 
+    def recent_docs(self, limit: int = 5) -> list[dict]:
+        rows = self.conn.execute(
+            "SELECT name,status,pages_done,pages_total,chunks_done FROM docs "
+            "ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
+        return [dict(r) for r in rows]
+
     def stats(self) -> dict:
         rows = self.conn.execute(
             "SELECT state, COUNT(*) c FROM jobs GROUP BY state").fetchall()

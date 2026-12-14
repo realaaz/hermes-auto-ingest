@@ -51,6 +51,7 @@ def test_end_to_end_pdf_and_dedup(tmp_path):
     assert status == "done"
     assert len(fake.facts) >= 20
     assert all(f["content"].startswith("[doc:") for f in fake.facts)
+    assert all(len(f["content"]) <= 1000 for f in fake.facts)  # holographic fact limit
     assert any("token-7" in f["content"] for f in fake.facts)
     # second enqueue of same file: door shut, no new facts
     assert not db.enqueue(doc_hash=h, path=str(pdf), size_bytes=pdf.stat().st_size,

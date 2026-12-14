@@ -7,16 +7,41 @@ import pymupdf
 ROOT = Path(__file__).resolve().parents[1]
 
 
+class FakeHandle:
+    def __init__(self, text):
+        self.text = text
+        self.edits = []
+
+    async def aedit(self, text):
+        self.edits.append(text)
+        self.text = text
+        return {"ok": True}
+
+    def edit(self, text):
+        self.edits.append(text)
+        return {"ok": True}
+
+
 class FakeCtx:
     def __init__(self, home):
         self.home = home
         self.hooks = {}
+        self.commands = {}
+        self.posted = []
 
     def profile_name(self):
         return "default"
 
     def register_hook(self, name, cb):
         self.hooks[name] = cb
+
+    def register_command(self, name, handler, description="", args_hint=""):
+        self.commands[name] = handler
+
+    async def apost_message(self, text):
+        h = FakeHandle(text)
+        self.posted.append(h)
+        return h
 
     def spawn_task(self, coro):
         coro.close()  # test only: worker loop itself is covered by queue tests
@@ -47,13 +72,19 @@ def test_hook_enqueues_pdf_only(tmp_path, monkeypatch):
     ctx = FakeCtx(tmp_path)
     mod.register(ctx)
     hook = ctx.hooks["post_llm_call"]
-    msg = f"[The user sent a document: 'note.pdf'. It is saved at: {pdf}. Its text is not inlined here.]"
-    hook(user_message=msg, session_id="s-9", platform="desktop")
-    hook(user_message="no attachment here", session_id="s-9", platform="desktop")
+    async def run_case():
+        msg = f"[The user sent a document: 'note.pdf'. It is saved at: {pdf}. Its text is not inlined here.]"
+        await hook(user_message=msg, session_id="s-9", platform="desktop")
+        await hook(user_message="no attachment here", session_id="s-9", platform="desktop")
+
+    asyncio.run(run_case())
 
     db = mod._state["db"]
     assert db.stats() == {"pending": 1}
     job = db.claim_next()
     assert job.session_id == "s-9" and job.platform == "desktop"
+    # interactive: editable status message posted, /ingest command works
+    assert len(ctx.posted) == 1 and "В очереди" in ctx.posted[0].text
+    assert "ingest" in ctx.commands
+    assert "note.pdf" in ctx.commands["ingest"]("")
     db.close()
-    asyncio.set_event_loop(asyncio.new_event_loop())

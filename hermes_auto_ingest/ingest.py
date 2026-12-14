@@ -41,8 +41,22 @@ def _fact_id_from(raw: Any) -> int | None:
     if isinstance(raw, dict):
         raw = raw.get("result") or raw.get("content") or json.dumps(raw)
     text = str(raw)
-    m = re.search(r'"fact_id"\s*:\s*(\d+)', text) or re.search(r"#(\d+)\b", text)
+    m = (re.search(r'"fact_id"\s*:\s*(\d+)', text)
+         or re.search(r'"id"\s*:\s*(\d+)', text)
+         or re.search(r"#(\d+)\b", text))
     return int(m.group(1)) if m else None
+
+
+class ChunkRejected(Exception):
+    """One chunk failed screening; skip it, keep the document going."""
+
+
+def _check_dispatch(raw: Any) -> None:
+    """A fact_store refusal must fail the job loudly, never checkpoint as done."""
+    text = raw if isinstance(raw, str) else json.dumps(raw, default=str)
+    text = text.replace('\\"', '"')  # unwrap nested result envelopes
+    if '"error"' in text or "Unknown tool" in text or text.strip().startswith("Error"):
+        raise RuntimeError(f"fact_store dispatch refused: {text[:300]}")
 
 
 def wait_while_paused(db: QueueDB, limits: Limits, watch: str, job: Job) -> None:
@@ -56,7 +70,7 @@ def wait_while_paused(db: QueueDB, limits: Limits, watch: str, job: Job) -> None
 
 
 def process_job(job: Job, db: QueueDB, dispatch, limits: Limits,
-                watch_path: str) -> str:
+                watch_path: str, on_progress=None) -> str:
     """dispatch(tool, args) -> tool result (str|dict). Returns doc status."""
     path = Path(job.path)
     if not path.is_file():
@@ -84,22 +98,35 @@ def process_job(job: Job, db: QueueDB, dispatch, limits: Limits,
         wait_while_paused(db, limits, watch_path, job)
         for page_no, text, links in batch:
             chars += len(text)
-            link_note = ("\nLinks: " + ", ".join(links[:20])) if links else ""
-            for ch in chunk_page(text, page_no):
+            link_note = ("\nLinks: " + ", ".join(links[:20]))[:110] if links else ""
+            for ch in chunk_page(text, page_no, target=780, overlap=120):
                 if chunk_ix >= MAX_CHUNKS or chars > MAX_CHARS:
                     partial = True
                     break
                 header = (f"[doc:{short} file:{path.name} p.{page_no}/{total_pages} "
                           f"type:text chunk:{chunk_ix}]\n")
                 content = header + ch.text + link_note
-                raw = dispatch("fact_store", {
-                    "action": "add",
-                    "content": content,
-                    "entities": [stem],
-                    "keywords": [f"doc:{short}", "auto-ingest", "type:text", "pdf"],
-                    "valid_from": valid_from,
-                    "origin": "inferred",
-                })
+                # Holographic refuses facts over 1000 chars; header+links are budgeted above,
+                # this assert-shaped guard keeps a future chunker change from going silent.
+                if len(content) > 1000:
+                    content = content[:997].rstrip() + "…"
+                try:
+                    raw = dispatch("fact_store", {
+                        "action": "add",
+                        "content": content,
+                        "entities": [stem],
+                        "keywords": [f"doc:{short}", "auto-ingest", "type:text", "pdf"],
+                        "valid_from": valid_from,
+                        "origin": "inferred",
+                    })
+                except ChunkRejected as exc:
+                    log.warning("chunk skipped (%s): %s", page_no, exc)
+                    db.record_fact(doc_hash, chunk_ix, None, page_no)
+                    chunk_ix += 1
+                    continue
+                if chunk_ix == 0:
+                    log.info("fact_store first dispatch raw: %s", str(raw)[:300])
+                _check_dispatch(raw)
                 db.record_fact(doc_hash, chunk_ix, _fact_id_from(raw), page_no)
                 chunk_ix += 1
             if partial:
@@ -107,6 +134,8 @@ def process_job(job: Job, db: QueueDB, dispatch, limits: Limits,
         pages_done = start1 + len(batch) - 1
         db.checkpoint(doc_hash, pages_done, chunk_ix)
         db.heartbeat(job.id)
+        if on_progress is not None:
+            on_progress(pages_done, total_pages, chunk_ix)
         if partial:
             break
 
@@ -127,7 +156,7 @@ async def rollback_doc(doc_hash: str, db: QueueDB, dispatch) -> int:
 
 
 async def run_worker(db: QueueDB, dispatch, limits: Limits, watch_path: str,
-                     *, should_stop=lambda: False) -> None:
+                     *, should_stop=lambda: False, notifier=None) -> None:
     """Single-consumer loop for stage 1 (concurrency=1)."""
     while not should_stop():
         reason = limits.pause_reason(watch_path)
@@ -141,11 +170,20 @@ async def run_worker(db: QueueDB, dispatch, limits: Limits, watch_path: str,
             continue
         t0 = time.time()
         try:
+            if notifier is not None:
+                notifier.started(job)
+            progress_cb = None
+            if notifier is not None and hasattr(notifier, "progress"):
+                progress_cb = lambda p, t, c, j=job: notifier.progress(j, p, t, c)  # noqa: E731
             status = await asyncio.to_thread(
-                process_job, job, db, dispatch, limits, watch_path)
+                process_job, job, db, dispatch, limits, watch_path, progress_cb)
+            if notifier is not None:
+                notifier.finished(job, status)
             log.info("job %s done status=%s in %.1fs", job.id, status, time.time() - t0)
         except Exception as exc:  # noqa: BLE001 - worker must survive bad files
             log.exception("job %s failed", job.id)
+            if notifier is not None:
+                notifier.failed(job, str(exc))
             db.fail(job, str(exc))
             if job.attempts >= db.max_attempts:
                 await asyncio.to_thread(rollback_doc, job.doc_hash, db, dispatch)
