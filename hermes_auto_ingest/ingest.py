@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .chunker import chunk_page
-from .pdf_text import iter_page_batches, page_count
+from .extractors import iter_segments, pdf_page_count
 from .queue_db import Job, QueueDB
 from .resources import Limits
 
@@ -78,7 +78,8 @@ def process_job(job: Job, db: QueueDB, dispatch, limits: Limits,
     size = path.stat().st_size
     if size > MAX_FILE_BYTES:
         raise ValueError(f"file too large: {size} bytes")
-    total_pages = page_count(job.path)
+    suffix = path.suffix.lower()
+    total_pages = pdf_page_count(job.path) if suffix == ".pdf" else 0
     if total_pages > MAX_PAGES:
         raise ValueError(f"too many pages: {total_pages}")
 
@@ -91,56 +92,67 @@ def process_job(job: Job, db: QueueDB, dispatch, limits: Limits,
     chunk_ix = db.chunks_done(doc_hash)
     chars = 0
     partial = False
+    cur_page: int | None = None
+    max_page_seen = done_pages
 
-    for start1, batch in iter_page_batches(job.path, BATCH_PAGES):
-        if start1 + len(batch) - 1 <= done_pages:
-            continue  # checkpoint: pages already written before a crash
-        wait_while_paused(db, limits, watch_path, job)
-        for page_no, text, links in batch:
-            chars += len(text)
-            link_note = ("\nLinks: " + ", ".join(links[:20]))[:110] if links else ""
-            for ch in chunk_page(text, page_no, target=780, overlap=120):
-                if chunk_ix >= MAX_CHUNKS or chars > MAX_CHARS:
-                    partial = True
-                    break
-                header = (f"[doc:{short} file:{path.name} p.{page_no}/{total_pages} "
-                          f"type:text chunk:{chunk_ix}]\n")
-                content = header + ch.text + link_note
-                # Holographic refuses facts over 1000 chars; header+links are budgeted above,
-                # this assert-shaped guard keeps a future chunker change from going silent.
-                if len(content) > 1000:
-                    content = content[:997].rstrip() + "…"
-                try:
-                    raw = dispatch("fact_store", {
-                        "action": "add",
-                        "content": content,
-                        "entities": [stem],
-                        "keywords": [f"doc:{short}", "auto-ingest", "type:text", "pdf"],
-                        "valid_from": valid_from,
-                        "origin": "inferred",
-                    })
-                except ChunkRejected as exc:
-                    log.warning("chunk skipped (%s): %s", page_no, exc)
-                    db.record_fact(doc_hash, chunk_ix, None, page_no)
-                    chunk_ix += 1
-                    continue
-                if chunk_ix == 0:
-                    log.info("fact_store first dispatch raw: %s", str(raw)[:300])
-                _check_dispatch(raw)
-                db.record_fact(doc_hash, chunk_ix, _fact_id_from(raw), page_no)
-                chunk_ix += 1
-            if partial:
-                break
-        pages_done = start1 + len(batch) - 1
-        db.checkpoint(doc_hash, pages_done, chunk_ix)
+    def checkpoint(page_done: int) -> None:
+        db.checkpoint(doc_hash, page_done, chunk_ix)
         db.heartbeat(job.id)
         if on_progress is not None:
-            on_progress(pages_done, total_pages, chunk_ix)
+            on_progress(page_done, total_pages, chunk_ix)
+
+    skip_before = done_pages if suffix == ".pdf" else 0
+    for seg in iter_segments(job.path, skip_before=skip_before):
+        page_no = seg.page
+        if page_no <= done_pages:
+            continue  # checkpoint: page already written before a crash
+        if cur_page is not None and page_no != cur_page:
+            checkpoint(cur_page)
+        if page_no != cur_page:
+            wait_while_paused(db, limits, watch_path, job)
+            cur_page = page_no
+        max_page_seen = max(max_page_seen, page_no)
+        chars += len(seg.text)
+        link_note = ("\nLinks: " + ", ".join(seg.links[:20]))[:110] if seg.links else ""
+        for ch in chunk_page(seg.text, page_no, target=780, overlap=120):
+            if chunk_ix >= MAX_CHUNKS or chars > MAX_CHARS:
+                partial = True
+                break
+            total_txt = str(total_pages) if total_pages else "?"
+            header = (f"[doc:{short} file:{path.name} p.{page_no}/{total_txt} "
+                      f"type:{seg.kind} chunk:{chunk_ix}]\n")
+            content = header + ch.text + link_note
+            # Holographic refuses facts over 1000 chars; header+links are budgeted above,
+            # this guard keeps a future chunker change from going silent.
+            if len(content) > 1000:
+                content = content[:997].rstrip() + "…"
+            try:
+                raw = dispatch("fact_store", {
+                    "action": "add",
+                    "content": content,
+                    "entities": [stem],
+                    "keywords": [f"doc:{short}", "auto-ingest", f"type:{seg.kind}", suffix.lstrip(".")],
+                    "valid_from": valid_from,
+                    "origin": "inferred",
+                })
+            except ChunkRejected as exc:
+                log.warning("chunk skipped (%s): %s", page_no, exc)
+                db.record_fact(doc_hash, chunk_ix, None, page_no)
+                chunk_ix += 1
+                continue
+            _check_dispatch(raw)
+            db.record_fact(doc_hash, chunk_ix, _fact_id_from(raw), page_no)
+            chunk_ix += 1
         if partial:
             break
 
+    if cur_page is not None and not partial:
+        checkpoint(cur_page)
+    elif partial and cur_page is not None:
+        checkpoint(cur_page)
+
     status = "partial" if partial else "done"
-    db.finish(job, status, total_pages)
+    db.finish(job, status, total_pages or max_page_seen or None)
     return status
 
 
@@ -155,9 +167,9 @@ async def rollback_doc(doc_hash: str, db: QueueDB, dispatch) -> int:
     return n
 
 
-async def run_worker(db: QueueDB, dispatch, limits: Limits, watch_path: str,
-                     *, should_stop=lambda: False, notifier=None) -> None:
-    """Single-consumer loop for stage 1 (concurrency=1)."""
+async def _consume(db: QueueDB, dispatch, limits: Limits, watch_path: str,
+                   *, should_stop=lambda: False, notifier=None) -> None:
+    """One consumer loop. N consumers share one queue; claim is atomic."""
     while not should_stop():
         reason = limits.pause_reason(watch_path)
         if reason is not None:
@@ -187,3 +199,23 @@ async def run_worker(db: QueueDB, dispatch, limits: Limits, watch_path: str,
             db.fail(job, str(exc))
             if job.attempts >= db.max_attempts:
                 await asyncio.to_thread(rollback_doc, job.doc_hash, db, dispatch)
+
+
+async def run_worker(db: QueueDB, dispatch, limits: Limits, watch_path: str,
+                     *, should_stop=lambda: False, notifier=None,
+                     concurrency: int = 1) -> None:
+    """Run `concurrency` consumers (clamped 1..4) over the shared queue."""
+    n = max(1, min(4, int(concurrency or 1)))
+    if n == 1:
+        await _consume(db, dispatch, limits, watch_path,
+                       should_stop=should_stop, notifier=notifier)
+        return
+    tasks = [asyncio.create_task(_consume(db, dispatch, limits, watch_path,
+                                          should_stop=should_stop, notifier=notifier))
+             for _ in range(n)]
+    try:
+        await asyncio.gather(*tasks)
+    finally:
+        for t in tasks:
+            if not t.done():
+                t.cancel()

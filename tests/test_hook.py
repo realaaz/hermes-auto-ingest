@@ -35,6 +35,9 @@ class FakeCtx:
     def register_hook(self, name, cb):
         self.hooks[name] = cb
 
+    def get_config(self, key, default=None):
+        return default
+
     def register_command(self, name, handler, description="", args_hint=""):
         self.commands[name] = handler
 

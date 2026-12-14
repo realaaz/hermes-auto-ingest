@@ -7,7 +7,10 @@ requires_hermes: ">=1.0.0"
 provides_hooks:
   - post_llm_call
 python_dependencies:
-  - "pymupdf>=1.24"
+  - "pymupdf>=1.24,<2"
+  - "python-docx>=1.1,<2"
+  - "openpyxl>=3.1,<4"
+  - "python-pptx>=1.0,<2"
 config_schema:
   concurrency:
     type: integer

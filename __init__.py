@@ -21,6 +21,7 @@ _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
+from hermes_auto_ingest.extractors import SUPPORTED_SUFFIXES  # noqa: E402
 from hermes_auto_ingest.ingest import run_worker, sha256_streaming  # noqa: E402
 from hermes_auto_ingest.notes import parse_attachment_paths  # noqa: E402
 from hermes_auto_ingest.queue_db import QueueDB  # noqa: E402
@@ -30,14 +31,22 @@ _state: dict = {"handles": {}, "last_edit": {}}
 EDIT_MIN_INTERVAL_S = 10.0
 
 
-def _db_path(ctx) -> Path:
+def _profile_home(ctx) -> Path:
+    """Real profile home via PluginState (durable, profile-scoped), env fallback."""
+    try:
+        return Path(ctx.state.data_dir).parents[1]
+    except Exception:
+        pass
     home = Path(os.environ.get("HERMES_HOME", str(Path.home() / ".hermes")))
     try:
         profile = ctx.profile_name()  # type: ignore[attr-defined]
     except Exception:
         profile = "default"
-    base = home if profile in ("default", "", None) else home / "profiles" / str(profile)
-    return base / "plugins" / "hermes-auto-ingest" / "queue.db"
+    return home if profile in ("default", "", None) else home / "profiles" / str(profile)
+
+
+def _db_path(ctx) -> Path:
+    return _profile_home(ctx) / "plugins" / "hermes-auto-ingest" / "queue.db"
 
 
 async def _post(ctx, text: str):
@@ -137,8 +146,7 @@ class FactWriter:
         if mod is None:
             import importlib
 
-            home = Path(os.environ.get("HERMES_HOME", str(Path.home() / ".hermes")))
-            pkg_dir = home / "plugins" / "holographic"
+            pkg_dir = _profile_home(self._ctx) / "plugins" / "holographic"
             import importlib.util
 
             spec = importlib.util.spec_from_file_location(
@@ -153,13 +161,7 @@ class FactWriter:
         self._screen = getattr(screen, "_fact_problem", None) if screen else None
 
     def _db_path(self) -> Path:
-        home = Path(os.environ.get("HERMES_HOME", str(Path.home() / ".hermes")))
-        try:
-            profile = self._ctx.profile_name()
-        except Exception:
-            profile = "default"
-        base = home if profile in ("default", "", None) else home / "profiles" / str(profile)
-        return base / "memory_store.db"
+        return _profile_home(self._ctx) / "memory_store.db"
 
     def __call__(self, tool: str, args: dict):
         from hermes_auto_ingest.ingest import ChunkRejected
@@ -194,7 +196,12 @@ def _ensure_worker(ctx):
     db = QueueDB(_db_path(ctx))
     limits = Limits()
     dispatch = FactWriter(ctx)
-    coro = run_worker(db, dispatch, limits, str(Path.home()), notifier=Notifier())
+    try:
+        concurrency = int(ctx.get_config("concurrency", 1) or 1)
+    except Exception:
+        concurrency = 1
+    coro = run_worker(db, dispatch, limits, str(Path.home()), notifier=Notifier(),
+                      concurrency=concurrency)
     try:
         _state["loop"] = asyncio.get_running_loop()
     except RuntimeError:
@@ -235,7 +242,7 @@ def register(ctx):
             db: QueueDB = _state["db"]
             for ref in refs:
                 p = Path(ref.path)
-                if p.suffix.lower() != ".pdf" or not p.is_file():
+                if p.suffix.lower() not in SUPPORTED_SUFFIXES or not p.is_file():
                     continue
                 try:
                     st = p.stat()
@@ -259,3 +266,8 @@ def register(ctx):
                              args_hint="<status>")
     except Exception:
         log.debug("auto-ingest slash command registration failed", exc_info=True)
+    # Drain jobs left pending by a previous gateway run, if a loop is live now.
+    try:
+        _ensure_worker(ctx)
+    except Exception:
+        pass  # no running loop at load time: first hook will spawn the worker
