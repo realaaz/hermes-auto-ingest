@@ -41,10 +41,13 @@ class FakeCtx:
     def register_command(self, name, handler, description="", args_hint=""):
         self.commands[name] = handler
 
-    async def apost_message(self, text):
+    def post_message(self, text):
         h = FakeHandle(text)
         self.posted.append(h)
         return h
+
+    async def apost_message(self, text):
+        return self.post_message(text)
 
     def spawn_task(self, coro):
         coro.close()  # test only: worker loop itself is covered by queue tests
@@ -73,16 +76,22 @@ def test_hook_enqueues_pdf_only(tmp_path, monkeypatch):
 
     mod = load_plugin()
     ctx = FakeCtx(tmp_path)
+
+    # Deterministic: no real worker thread in test; hook only enqueues.
+    def fake_ensure(c):
+        st = mod._get_state(c)
+        if st.get("db") is None:
+            st["db"] = mod.QueueDB(mod._db_path(c))
+        return st
+
+    mod._ensure_worker = fake_ensure
     mod.register(ctx)
     hook = ctx.hooks["post_llm_call"]
-    async def run_case():
-        msg = f"[The user sent a document: 'note.pdf'. It is saved at: {pdf}. Its text is not inlined here.]"
-        await hook(user_message=msg, session_id="s-9", platform="desktop")
-        await hook(user_message="no attachment here", session_id="s-9", platform="desktop")
+    msg = f"[The user sent a document: 'note.pdf'. It is saved at: {pdf}. Its text is not inlined here.]"
+    hook(user_message=msg, session_id="s-9", platform="desktop")
+    hook(user_message="no attachment here", session_id="s-9", platform="desktop")
 
-    asyncio.run(run_case())
-
-    db = mod._state["db"]
+    db = mod._get_state(ctx)["db"]
     assert db.stats() == {"pending": 1}
     job = db.claim_next()
     assert job.session_id == "s-9" and job.platform == "desktop"

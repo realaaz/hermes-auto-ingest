@@ -1,9 +1,10 @@
-"""hermes-auto-ingest: durable attachment queue -> profile facts (stage 1: PDF text).
+"""hermes-auto-ingest: durable attachment queue -> profile facts.
 
-Interactive feedback uses ctx.post_message/apost_message: one editable status
-message per document on every surface (Telegram edits in place, Desktop/TUI
-show a keyed notice, classic CLI queues a notice line). No capability grant
-is needed: a post can only reach the conversation that invoked the plugin.
+Interactive feedback: one editable status message per document via
+ctx.post_message (sync form used from the hook thread; it schedules onto
+the gateway loop). The worker runs on its own dedicated thread + event
+loop, never on the hook's ephemeral loop (post_llm_call is invoked via the
+sync hook dispatcher). State is keyed per profile.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ import asyncio
 import logging
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -22,13 +24,14 @@ if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
 from hermes_auto_ingest.extractors import SUPPORTED_SUFFIXES  # noqa: E402
-from hermes_auto_ingest.ingest import run_worker, sha256_streaming  # noqa: E402
+from hermes_auto_ingest.ingest import MAX_FILE_BYTES, run_worker, sha256_streaming  # noqa: E402
 from hermes_auto_ingest.notes import parse_attachment_paths  # noqa: E402
 from hermes_auto_ingest.queue_db import QueueDB  # noqa: E402
 from hermes_auto_ingest.resources import Limits  # noqa: E402
 
-_state: dict = {"handles": {}, "last_edit": {}}
 EDIT_MIN_INTERVAL_S = 10.0
+_states: dict[str, dict] = {}
+_states_lock = threading.Lock()
 
 
 def _profile_home(ctx) -> Path:
@@ -49,49 +52,63 @@ def _db_path(ctx) -> Path:
     return _profile_home(ctx) / "plugins" / "hermes-auto-ingest" / "queue.db"
 
 
-async def _post(ctx, text: str):
-    """Post an editable status message; return handle or None. Never raises."""
+def _get_state(ctx) -> dict:
+    key = str(_db_path(ctx))
+    with _states_lock:
+        st = _states.get(key)
+        if st is None:
+            st = {"handles": {}, "last_edit": {}, "thread": None, "db": None,
+                  "worker_loop": None, "lock": threading.Lock()}
+            _states[key] = st
+        return st
+
+
+def _post(ctx, text: str):
+    """Post an editable status message (sync form, thread-safe). Never raises."""
     try:
-        if hasattr(ctx, "apost_message"):
-            return await ctx.apost_message(text)
         return ctx.post_message(text)
     except Exception:
         log.debug("auto-ingest status post failed", exc_info=True)
         return None
 
 
-def _edit_soon(handle, text: str) -> None:
-    """Schedule an edit on the gateway loop from any thread. Never raises."""
-    if handle is None:
-        return
-    loop = _state.get("loop")
-    if loop is None:
-        return
-
-    async def _do() -> None:
-        try:
-            if hasattr(handle, "aedit"):
-                await handle.aedit(text)
-            else:
-                handle.edit(text)
-        except Exception:
-            log.debug("auto-ingest status edit failed", exc_info=True)
-
-    try:
-        loop.call_soon_threadsafe(lambda: asyncio.ensure_future(_do()))
-    except Exception:
-        pass
-
-
 class Notifier:
-    """Worker-thread safe callbacks: started/progress/finished/failed."""
+    """Edits run on the worker thread's own loop via handle.aedit."""
+
+    def __init__(self, state: dict):
+        self._st = state
+
+    def _edit_soon(self, handle, text: str) -> None:
+        if handle is None:
+            return
+        loop = self._st.get("worker_loop")
+        if loop is None or loop.is_closed():
+            return
+
+        async def _do() -> None:
+            try:
+                if hasattr(handle, "aedit"):
+                    await handle.aedit(text)
+                else:
+                    await asyncio.to_thread(handle.edit, text)
+            except Exception:
+                log.debug("auto-ingest status edit failed", exc_info=True)
+
+        try:
+            loop.call_soon_threadsafe(lambda: asyncio.ensure_future(_do()))
+        except Exception:
+            pass
 
     def _maybe_edit(self, doc_hash: str, text: str, force: bool = False) -> None:
         now = time.time()
-        if not force and now - _state["last_edit"].get(doc_hash, 0) < EDIT_MIN_INTERVAL_S:
+        if not force and now - self._st["last_edit"].get(doc_hash, 0) < EDIT_MIN_INTERVAL_S:
             return
-        _state["last_edit"][doc_hash] = now
-        _edit_soon(_state["handles"].get(doc_hash), text)
+        self._st["last_edit"][doc_hash] = now
+        self._edit_soon(self._st["handles"].get(doc_hash), text)
+
+    def _evict(self, doc_hash: str) -> None:
+        self._st["handles"].pop(doc_hash, None)
+        self._st["last_edit"].pop(doc_hash, None)
 
     def started(self, job) -> None:
         self._maybe_edit(job.doc_hash,
@@ -108,11 +125,13 @@ class Notifier:
             job.doc_hash,
             f"✅ Готово: {Path(job.path).name} ({status}). "
             "Спрашивайте в любом чате этого профиля.", force=True)
+        self._evict(job.doc_hash)
 
     def failed(self, job, error: str) -> None:
         self._maybe_edit(
             job.doc_hash,
             f"⚠️ Документ не обработан: {Path(job.path).name}. Повтор по расписанию.", force=True)
+        self._evict(job.doc_hash)
 
 
 def _find_holographic_module(suffix: str):
@@ -131,34 +150,48 @@ class FactWriter:
     """Write facts through Holographic's own MemoryStore (shared singleton
     per profile DB). The fact_store tool is registered per agent session and
     is invisible to plugin-scope dispatch ('Unknown tool'), so the tool path
-    cannot be used from a background worker. Screening (_fact_problem) is
-    reused when the loaded module is available."""
+    cannot be used from a background worker. Screening is fail-closed:
+    if holographic's screen module cannot be loaded, chunks are rejected
+    (job dead-letters) instead of being stored unscreened."""
 
     def __init__(self, ctx):
         self._ctx = ctx
         self._store = None
         self._screen = None
+        self._lock = threading.Lock()
 
     def _load(self):
         if self._store is not None:
             return
-        mod = _find_holographic_module("holographic/store.py")
-        if mod is None:
-            import importlib
+        with self._lock:
+            if self._store is not None:
+                return
+            mod = _find_holographic_module("holographic/store.py")
+            if mod is None:
+                import importlib
+                import importlib.util
 
-            pkg_dir = _profile_home(self._ctx) / "plugins" / "holographic"
-            import importlib.util
+                pkg_dir = _profile_home(self._ctx) / "plugins" / "holographic"
+                spec = importlib.util.spec_from_file_location(
+                    "holographic_pkg", pkg_dir / "__init__.py",
+                    submodule_search_locations=[str(pkg_dir)])
+                if spec is None or spec.loader is None:
+                    raise RuntimeError("holographic store module not loadable")
+                pkg = importlib.util.module_from_spec(spec)
+                sys.modules["holographic_pkg"] = pkg
+                spec.loader.exec_module(pkg)
+                mod = importlib.import_module("holographic_pkg.store")
+            self._store = mod.MemoryStore(self._db_path())
+            screen = _find_holographic_module("holographic/screen.py")
+            if screen is None:
+                try:
+                    import importlib
 
-            spec = importlib.util.spec_from_file_location(
-                "holographic_pkg", pkg_dir / "__init__.py",
-                submodule_search_locations=[str(pkg_dir)])
-            pkg = importlib.util.module_from_spec(spec)
-            sys.modules["holographic_pkg"] = pkg
-            spec.loader.exec_module(pkg)
-            mod = importlib.import_module("holographic_pkg.store")
-        self._store = mod.MemoryStore(self._db_path())
-        screen = _find_holographic_module("holographic/screen.py")
-        self._screen = getattr(screen, "_fact_problem", None) if screen else None
+                    pkg_name = mod.__package__ or "holographic_pkg"
+                    screen = importlib.import_module(f"{pkg_name}.screen")
+                except Exception:
+                    screen = None
+            self._screen = getattr(screen, "_fact_problem", None) if screen else None
 
     def _db_path(self) -> Path:
         return _profile_home(self._ctx) / "memory_store.db"
@@ -169,11 +202,12 @@ class FactWriter:
         self._load()
         action = args.get("action")
         if action == "add":
+            if self._screen is None:
+                raise RuntimeError("fact screening unavailable (fail closed)")
             content = args["content"]
-            if self._screen is not None:
-                problem = self._screen(content)
-                if problem:
-                    raise ChunkRejected(problem)
+            problem = self._screen(content)
+            if problem:
+                raise ChunkRejected(problem)
             tags = ",".join(args.get("keywords") or [])
             fid, _created = self._store.add_fact_status(
                 content, category="general", tags=tags,
@@ -190,72 +224,94 @@ class FactWriter:
         raise RuntimeError(f"FactWriter: unsupported action {action!r}")
 
 
-def _ensure_worker(ctx):
-    if _state.get("task") is not None:
-        return
-    db = QueueDB(_db_path(ctx))
-    limits = Limits()
-    dispatch = FactWriter(ctx)
-    try:
-        concurrency = int(ctx.get_config("concurrency", 1) or 1)
-    except Exception:
-        concurrency = 1
-    coro = run_worker(db, dispatch, limits, str(Path.home()), notifier=Notifier(),
-                      concurrency=concurrency)
-    try:
-        _state["loop"] = asyncio.get_running_loop()
-    except RuntimeError:
-        _state["loop"] = None
-    try:
-        _state["task"] = ctx.spawn_task(coro)  # supervised; cancelled on unload
-    except Exception:
-        _state["task"] = asyncio.get_running_loop().create_task(coro)
-    _state["db"] = db
+def _ensure_worker(ctx) -> dict:
+    st = _get_state(ctx)
+    thread = st.get("thread")
+    if thread is not None and thread.is_alive():
+        return st
+    with st["lock"]:
+        thread = st.get("thread")
+        if thread is not None and thread.is_alive():
+            return st
+        if st.get("db") is None:
+            st["db"] = QueueDB(_db_path(ctx))
+        db = st["db"]
+        try:
+            concurrency = int(ctx.get_config("concurrency", 1) or 1)
+        except Exception:
+            concurrency = 1
 
+        def _thread_main() -> None:
+            async def _loop_main() -> None:
+                st["worker_loop"] = asyncio.get_running_loop()
+                await run_worker(db, FactWriter(ctx), Limits(), str(Path.home()),
+                                 notifier=Notifier(st), concurrency=concurrency)
 
-def _ingest_command(raw_args: str = "") -> str:
-    db = _state.get("db")
-    if db is None:
-        return "auto-ingest: очередь ещё не инициализирована."
-    stats = db.stats()
-    lines = [f"auto-ingest очередь: {stats or 'пусто'}"]
-    for d in db.recent_docs(5):
-        lines.append(
-            f"- {d['name']}: {d['status']}, страниц {d['pages_done']}/{d['pages_total']}, "
-            f"фрагментов {d['chunks_done']}")
-    return "\n".join(lines)
+            try:
+                asyncio.run(_loop_main())
+            except Exception:
+                log.exception("auto-ingest worker thread exited")
+
+        t = threading.Thread(target=_thread_main, name="hermes-auto-ingest",
+                             daemon=True)
+        t.start()
+        st["thread"] = t
+    return st
 
 
 def register(ctx):
-    async def on_post_llm_call(**kwargs):
+    def _ingest_command(raw_args: str = "") -> str:
+        st = _ensure_worker(ctx)
+        db = st["db"]
+        stats = db.stats()
+        lines = [f"auto-ingest очередь: {stats or 'пусто'}"]
+        for d in db.recent_docs(5):
+            lines.append(
+                f"- {d['name']}: {d['status']}, страниц {d['pages_done']}/{d['pages_total']}, "
+                f"фрагментов {d['chunks_done']}")
+        return "\n".join(lines)
+
+    def on_post_llm_call(**kwargs):
+        # Sync hook: post_llm_call is dispatched via the sync invoke_hook on a
+        # worker thread with an ephemeral loop. Never await gateway APIs here;
+        # ctx.post_message is thread-safe and schedules onto the gateway loop.
         try:
             refs = parse_attachment_paths(kwargs.get("user_message") or "")
             if not refs:
                 return
-            _ensure_worker(ctx)
-            try:
-                from tools.registry import current_session_tool_scope
-
-                _state["tool_scope"] = current_session_tool_scope()
-            except Exception:
-                pass
-            db: QueueDB = _state["db"]
+            st = _ensure_worker(ctx)
+            db: QueueDB = st["db"]
+            home = _profile_home(ctx).resolve()
             for ref in refs:
                 p = Path(ref.path)
                 if p.suffix.lower() not in SUPPORTED_SUFFIXES or not p.is_file():
                     continue
                 try:
-                    st = p.stat()
+                    resolved = p.resolve()
                 except OSError:
                     continue
-                doc_hash = sha256_streaming(ref.path)
-                ok = db.enqueue(doc_hash=doc_hash, path=ref.path, size_bytes=st.st_size,
-                                session_id=kwargs.get("session_id"),
-                                platform=kwargs.get("platform"), mtime=st.st_mtime)
-                if ok and doc_hash not in _state["handles"]:
-                    _state["handles"][doc_hash] = await _post(
+                if home not in resolved.parents and resolved != home:
+                    log.warning("auto-ingest: path outside profile home rejected: %s", resolved)
+                    continue
+                try:
+                    stt = p.stat()
+                except OSError:
+                    continue
+                if stt.st_size > MAX_FILE_BYTES:
+                    handle = _post(ctx, f"⚠️ Файл слишком большой для индексации: {p.name}")
+                    continue
+                doc_hash = asyncio.run(asyncio.to_thread(sha256_streaming, str(resolved)))
+                result = db.enqueue(doc_hash=doc_hash, path=str(resolved),
+                                    size_bytes=stt.st_size,
+                                    session_id=kwargs.get("session_id"),
+                                    platform=kwargs.get("platform"), mtime=stt.st_mtime)
+                if result == "queued" and doc_hash not in st["handles"]:
+                    st["handles"][doc_hash] = _post(
                         ctx, f"📥 В очереди на индексацию: {p.name} "
-                             f"({st.st_size // 1024} КБ). Статус: /ingest")
+                             f"({stt.st_size // 1024} КБ). Статус: /ingest")
+                elif result == "backpressure":
+                    _post(ctx, f"⏸ Очередь индексации полна, файл позже: {p.name}. "
+                               "Статус: /ingest")
         except Exception:
             log.exception("auto-ingest hook failed")
 
@@ -266,8 +322,9 @@ def register(ctx):
                              args_hint="<status>")
     except Exception:
         log.debug("auto-ingest slash command registration failed", exc_info=True)
-    # Drain jobs left pending by a previous gateway run, if a loop is live now.
+    # Start the worker now if possible so pending jobs drain after a restart.
+    # The worker lives on its own thread, so no gateway loop is needed here.
     try:
         _ensure_worker(ctx)
     except Exception:
-        pass  # no running loop at load time: first hook will spawn the worker
+        log.debug("auto-ingest worker start at register failed", exc_info=True)

@@ -8,13 +8,13 @@ import json
 import logging
 import re
 import time
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from .chunker import chunk_page
 from .extractors import iter_segments, pdf_page_count
-from .queue_db import Job, QueueDB
+from .queue_db import Job, LeaseLost, QueueDB
 from .resources import Limits
 
 log = logging.getLogger("hermes_auto_ingest")
@@ -38,13 +38,21 @@ def sha256_streaming(path: str, block: int = 1 << 20) -> str:
 
 
 def _fact_id_from(raw: Any) -> int | None:
-    if isinstance(raw, dict):
-        raw = raw.get("result") or raw.get("content") or json.dumps(raw)
-    text = str(raw)
-    m = (re.search(r'"fact_id"\s*:\s*(\d+)', text)
-         or re.search(r'"id"\s*:\s*(\d+)', text)
-         or re.search(r"#(\d+)\b", text))
-    return int(m.group(1)) if m else None
+    """Strict JSON parse only - a guessed id must never feed rollback deletes."""
+    text = raw if isinstance(raw, str) else json.dumps(raw, default=str)
+    try:
+        obj = json.loads(text)
+    except Exception:
+        return None
+    if isinstance(obj, dict):
+        for key in ("fact_id", "id"):
+            v = obj.get(key)
+            if isinstance(v, int):
+                return v
+        inner = obj.get("result") or obj.get("content")
+        if isinstance(inner, str):
+            return _fact_id_from(inner)
+    return None
 
 
 class ChunkRejected(Exception):
@@ -65,7 +73,7 @@ def wait_while_paused(db: QueueDB, limits: Limits, watch: str, job: Job) -> None
         if reason is None:
             return
         log.warning("ingest paused (%s)", reason)
-        db.heartbeat(job.id)
+        db.heartbeat(job)
         time.sleep(5)
 
 
@@ -86,7 +94,8 @@ def process_job(job: Job, db: QueueDB, dispatch, limits: Limits,
     doc_hash = job.doc_hash
     short = doc_hash[:16]
     mtime = path.stat().st_mtime
-    valid_from = date.fromtimestamp(mtime).isoformat()
+    # Store rejects future valid_from (its "today" is UTC); clamp across midnight boundaries.
+    valid_from = min(date.fromtimestamp(mtime), datetime.now(timezone.utc).date()).isoformat()
     stem = path.stem[:40] or "document"
     done_pages = db.pages_done(doc_hash)
     chunk_ix = db.chunks_done(doc_hash)
@@ -96,8 +105,7 @@ def process_job(job: Job, db: QueueDB, dispatch, limits: Limits,
     max_page_seen = done_pages
 
     def checkpoint(page_done: int) -> None:
-        db.checkpoint(doc_hash, page_done, chunk_ix)
-        db.heartbeat(job.id)
+        db.checkpoint(job, page_done, chunk_ix)
         if on_progress is not None:
             on_progress(page_done, total_pages, chunk_ix)
 
@@ -156,14 +164,20 @@ def process_job(job: Job, db: QueueDB, dispatch, limits: Limits,
     return status
 
 
-async def rollback_doc(doc_hash: str, db: QueueDB, dispatch) -> int:
+def rollback_doc(doc_hash: str, db: QueueDB, dispatch) -> int:
+    """Forget every recorded fact and clear the journal rows. Sync: safe from
+    a worker thread. Rows with fact_id NULL were screened/skipped chunks -
+    nothing was stored for them, so deleting the row completes rollback."""
     n = 0
-    for fid in db.fact_ids(doc_hash):
-        try:
-            dispatch("fact_store", {"action": "forget", "fact_id": fid})
-            n += 1
-        except Exception:
-            log.exception("rollback fact %s failed", fid)
+    for chunk_ix, fid in db.fact_rows(doc_hash):
+        if fid is not None:
+            try:
+                dispatch("fact_store", {"action": "forget", "fact_id": fid})
+                n += 1
+            except Exception:
+                log.exception("rollback fact %s failed", fid)
+                continue
+        db.delete_fact_row(doc_hash, chunk_ix)
     return n
 
 
@@ -192,12 +206,21 @@ async def _consume(db: QueueDB, dispatch, limits: Limits, watch_path: str,
             if notifier is not None:
                 notifier.finished(job, status)
             log.info("job %s done status=%s in %.1fs", job.id, status, time.time() - t0)
+        except LeaseLost:
+            # Another worker owns this job now; never overwrite its outcome.
+            log.warning("job %s lease lost, abandoning", job.id)
+            continue
         except Exception as exc:  # noqa: BLE001 - worker must survive bad files
             log.exception("job %s failed", job.id)
             if notifier is not None:
                 notifier.failed(job, str(exc))
-            db.fail(job, str(exc))
-            if job.attempts >= db.max_attempts:
+            terminal = isinstance(exc, (FileNotFoundError, ValueError))
+            try:
+                db.fail(job, str(exc), terminal=terminal)
+            except LeaseLost:
+                log.warning("job %s lease lost during fail, abandoning", job.id)
+                continue
+            if terminal or job.attempts >= db.max_attempts:
                 await asyncio.to_thread(rollback_doc, job.doc_hash, db, dispatch)
 
 

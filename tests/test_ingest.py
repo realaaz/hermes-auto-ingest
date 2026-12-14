@@ -44,7 +44,7 @@ def test_end_to_end_pdf_and_dedup(tmp_path):
     db = QueueDB(tmp_path / "q.db")
     h = sha256_streaming(str(pdf))
     assert db.enqueue(doc_hash=h, path=str(pdf), size_bytes=pdf.stat().st_size,
-                      session_id="sess-1", platform="desktop", mtime=pdf.stat().st_mtime)
+                      session_id="sess-1", platform="desktop", mtime=pdf.stat().st_mtime) == "queued"
     job = db.claim_next()
     fake = FakeDispatch()
     status = process_job(job, db, fake, Limits(), str(tmp_path))
@@ -54,7 +54,7 @@ def test_end_to_end_pdf_and_dedup(tmp_path):
     assert all(len(f["content"]) <= 1000 for f in fake.facts)  # holographic fact limit
     assert any("token-7" in f["content"] for f in fake.facts)
     # second enqueue of same file: door shut, no new facts
-    assert not db.enqueue(doc_hash=h, path=str(pdf), size_bytes=pdf.stat().st_size,
-                          session_id="sess-2", platform="desktop", mtime=None)
+    assert db.enqueue(doc_hash=h, path=str(pdf), size_bytes=pdf.stat().st_size,
+                          session_id="sess-2", platform="desktop", mtime=None) == "duplicate"
     assert db.pages_done(h) == 20
     db.close()
