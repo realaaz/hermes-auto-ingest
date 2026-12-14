@@ -1,0 +1,59 @@
+import asyncio
+import importlib.util
+from pathlib import Path
+
+import pymupdf
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class FakeCtx:
+    def __init__(self, home):
+        self.home = home
+        self.hooks = {}
+
+    def profile_name(self):
+        return "default"
+
+    def register_hook(self, name, cb):
+        self.hooks[name] = cb
+
+    def spawn_task(self, coro):
+        coro.close()  # test only: worker loop itself is covered by queue tests
+        return object()
+
+    def dispatch_tool(self, tool, args):  # pragma: no cover
+        raise AssertionError("worker must not run in this test")
+
+
+def load_plugin():
+    spec = importlib.util.spec_from_file_location(
+        "auto_ingest_root", ROOT / "__init__.py",
+        submodule_search_locations=[str(ROOT)])
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_hook_enqueues_pdf_only(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    pdf = tmp_path / "note.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((72, 72), "hello hook")
+    doc.save(str(pdf)); doc.close()
+
+    mod = load_plugin()
+    ctx = FakeCtx(tmp_path)
+    mod.register(ctx)
+    hook = ctx.hooks["post_llm_call"]
+    msg = f"[The user sent a document: 'note.pdf'. It is saved at: {pdf}. Its text is not inlined here.]"
+    hook(user_message=msg, session_id="s-9", platform="desktop")
+    hook(user_message="no attachment here", session_id="s-9", platform="desktop")
+
+    db = mod._state["db"]
+    assert db.stats() == {"pending": 1}
+    job = db.claim_next()
+    assert job.session_id == "s-9" and job.platform == "desktop"
+    db.close()
+    asyncio.set_event_loop(asyncio.new_event_loop())

@@ -1,0 +1,151 @@
+"""Ingest worker: hash -> batched pages -> chunks -> facts -> checkpoint."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import re
+import time
+from datetime import date
+from pathlib import Path
+from typing import Any
+
+from .chunker import chunk_page
+from .pdf_text import iter_page_batches, page_count
+from .queue_db import Job, QueueDB
+from .resources import Limits
+
+log = logging.getLogger("hermes_auto_ingest")
+
+MAX_FILE_BYTES = 512 << 20
+MAX_PAGES = 10_000
+MAX_CHUNKS = 30_000
+MAX_CHARS = 30_000_000
+BATCH_PAGES = 10
+
+
+def sha256_streaming(path: str, block: int = 1 << 20) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            data = fh.read(block)
+            if not data:
+                break
+            h.update(data)
+    return h.hexdigest()
+
+
+def _fact_id_from(raw: Any) -> int | None:
+    if isinstance(raw, dict):
+        raw = raw.get("result") or raw.get("content") or json.dumps(raw)
+    text = str(raw)
+    m = re.search(r'"fact_id"\s*:\s*(\d+)', text) or re.search(r"#(\d+)\b", text)
+    return int(m.group(1)) if m else None
+
+
+def wait_while_paused(db: QueueDB, limits: Limits, watch: str, job: Job) -> None:
+    while True:
+        reason = limits.pause_reason(watch)
+        if reason is None:
+            return
+        log.warning("ingest paused (%s)", reason)
+        db.heartbeat(job.id)
+        time.sleep(5)
+
+
+def process_job(job: Job, db: QueueDB, dispatch, limits: Limits,
+                watch_path: str) -> str:
+    """dispatch(tool, args) -> tool result (str|dict). Returns doc status."""
+    path = Path(job.path)
+    if not path.is_file():
+        raise FileNotFoundError(job.path)
+    size = path.stat().st_size
+    if size > MAX_FILE_BYTES:
+        raise ValueError(f"file too large: {size} bytes")
+    total_pages = page_count(job.path)
+    if total_pages > MAX_PAGES:
+        raise ValueError(f"too many pages: {total_pages}")
+
+    doc_hash = job.doc_hash
+    short = doc_hash[:16]
+    mtime = path.stat().st_mtime
+    valid_from = date.fromtimestamp(mtime).isoformat()
+    stem = path.stem[:40] or "document"
+    done_pages = db.pages_done(doc_hash)
+    chunk_ix = db.chunks_done(doc_hash)
+    chars = 0
+    partial = False
+
+    for start1, batch in iter_page_batches(job.path, BATCH_PAGES):
+        if start1 + len(batch) - 1 <= done_pages:
+            continue  # checkpoint: pages already written before a crash
+        wait_while_paused(db, limits, watch_path, job)
+        for page_no, text, links in batch:
+            chars += len(text)
+            link_note = ("\nLinks: " + ", ".join(links[:20])) if links else ""
+            for ch in chunk_page(text, page_no):
+                if chunk_ix >= MAX_CHUNKS or chars > MAX_CHARS:
+                    partial = True
+                    break
+                header = (f"[doc:{short} file:{path.name} p.{page_no}/{total_pages} "
+                          f"type:text chunk:{chunk_ix}]\n")
+                content = header + ch.text + link_note
+                raw = dispatch("fact_store", {
+                    "action": "add",
+                    "content": content,
+                    "entities": [stem],
+                    "keywords": [f"doc:{short}", "auto-ingest", "type:text", "pdf"],
+                    "valid_from": valid_from,
+                    "origin": "inferred",
+                })
+                db.record_fact(doc_hash, chunk_ix, _fact_id_from(raw), page_no)
+                chunk_ix += 1
+            if partial:
+                break
+        pages_done = start1 + len(batch) - 1
+        db.checkpoint(doc_hash, pages_done, chunk_ix)
+        db.heartbeat(job.id)
+        if partial:
+            break
+
+    status = "partial" if partial else "done"
+    db.finish(job, status, total_pages)
+    return status
+
+
+async def rollback_doc(doc_hash: str, db: QueueDB, dispatch) -> int:
+    n = 0
+    for fid in db.fact_ids(doc_hash):
+        try:
+            dispatch("fact_store", {"action": "forget", "fact_id": fid})
+            n += 1
+        except Exception:
+            log.exception("rollback fact %s failed", fid)
+    return n
+
+
+async def run_worker(db: QueueDB, dispatch, limits: Limits, watch_path: str,
+                     *, should_stop=lambda: False) -> None:
+    """Single-consumer loop for stage 1 (concurrency=1)."""
+    while not should_stop():
+        reason = limits.pause_reason(watch_path)
+        if reason is not None:
+            log.info("worker idle: %s", reason)
+            await asyncio.sleep(5)
+            continue
+        job = db.claim_next()
+        if job is None:
+            await asyncio.sleep(1)
+            continue
+        t0 = time.time()
+        try:
+            status = await asyncio.to_thread(
+                process_job, job, db, dispatch, limits, watch_path)
+            log.info("job %s done status=%s in %.1fs", job.id, status, time.time() - t0)
+        except Exception as exc:  # noqa: BLE001 - worker must survive bad files
+            log.exception("job %s failed", job.id)
+            db.fail(job, str(exc))
+            if job.attempts >= db.max_attempts:
+                await asyncio.to_thread(rollback_doc, job.doc_hash, db, dispatch)

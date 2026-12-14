@@ -1,0 +1,17 @@
+name: hermes-auto-ingest
+version: 0.1.0
+description: "Auto-ingest chat attachments into profile memory via a durable SQLite queue."
+author: "Ivan Zakoretskyi"
+kind: standalone
+requires_hermes: ">=1.0.0"
+provides_hooks:
+  - post_llm_call
+python_dependencies:
+  - "pymupdf>=1.24"
+config_schema:
+  concurrency:
+    type: integer
+    default: 1
+  max_pending_jobs:
+    type: integer
+    default: 32
